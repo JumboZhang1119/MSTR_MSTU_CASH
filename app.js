@@ -1,766 +1,155 @@
-(() => {
-  const E = window.StrategyEngine;
-  const CFG = window.APP_CONFIG || {};
-  const SETTINGS_KEY = 'v7_overheat';
-  const SQL_ADD_LOW = 'alter table public.market_daily_prices add column if not exists low double precision;';
-  const sb =
-    window.supabase && CFG.supabaseUrl && CFG.supabaseAnonKey
-      ? window.supabase.createClient(CFG.supabaseUrl, CFG.supabaseAnonKey)
-      : null;
-
-  const $ = (id) => document.getElementById(id);
-  const LABEL = {
-    CASH: '100% 現金',
-    MSTR: '100% MSTR（1 倍）',
-    MSTU: '100% MSTU（2 倍）',
-  };
-  const WINDOWS = {
-    hybrid2022: {
-      title: '2022 週期含合成 MSTU（2022-10-10 起）',
-      desc: '2024-09-18 前的 MSTU 為年化 40% 算術拖累合成序列，用來觀察完整多空循環與過熱降槓桿保護。',
-      start: '2022-10-10',
-      mode: 'hybrid',
-      init: 'MSTR',
-    },
-    real2024: {
-      title: '2024 真實 MSTU（2024-09-18 起）',
-      desc: '自 MSTU 上市首日起全段使用真實行情；前段均線尚未滿期時自然先持 1 倍 MSTR。',
-      start: '2024-09-18',
-      mode: 'realOnly',
-      init: 'MSTR',
-    },
-    track2026: {
-      title: '2026 持續追蹤（2026-01-02 起）',
-      desc: '用來觀察今年以來的即時追蹤表現與回撤控制，不拿來反推或過擬合參數。',
-      start: '2026-01-02',
-      mode: 'realOnly',
-      init: 'MODEL',
-    },
-  };
-
-  let seedData = null;
-  let cloudData = null;
-  let user = null;
-  let params = E.checkParams(E.DEFAULTS);
-  let activeWin = 'hybrid2022';
-  let decision = null;
-  let rows = [];
-  let cloudSchemaMissingLow = false;
-
-  const fmt$ = (v) =>
-    '$' + Math.round(v).toLocaleString('en-US');
-  const fmtPct = (v) => `${v >= 0 ? '+' : ''}${(v * 100).toFixed(1)}%`;
-  const fmtBias = (v) => (Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(1)}%` : '—');
-  const fmtPrice = (v) => (Number.isFinite(v) ? v.toFixed(2) : '—');
-
-  const validData = (d) =>
-    Boolean(d && Array.isArray(d.MSTR) && Array.isArray(d.MSTU) && d.MSTR.length >= 250 && d.MSTU.length >= 30);
-
-  const activeData = () => (validData(cloudData) ? cloudData : seedData);
-
-  const allowedParams = (p) => ({
-    mstr: p.mstr,
-    mstu: p.mstu,
-    long: p.long,
-    slope: p.slope,
-    useOverheat: p.useOverheat,
-    overheatPct: p.overheatPct,
-    coolPct: p.coolPct,
-  });
-
-  function nextWeekday(dateStr) {
-    const d = new Date(dateStr + 'T12:00:00Z');
-    do {
-      d.setUTCDate(d.getUTCDate() + 1);
-    } while (d.getUTCDay() === 0 || d.getUTCDay() === 6);
-    return d.toISOString().slice(0, 10);
-  }
-
-  function setStatus(msg) {
-    $('cloudStatus').textContent = msg;
-  }
-
-  function syncOverheatInputs() {
-    const on = $('pUseOverheat').checked;
-    $('pOverheatPct').disabled = !on;
-    $('pCoolPct').disabled = !on;
-  }
-
-  function fillParams() {
-    $('pMstr').value = params.mstr;
-    $('pMstu').value = params.mstu;
-    $('pLong').value = params.long;
-    $('pSlope').value = params.slope;
-    $('pUseOverheat').checked = params.useOverheat;
-    $('pOverheatPct').value = params.overheatPct;
-    $('pCoolPct').value = params.coolPct;
-    syncOverheatInputs();
-  }
-
-  function inspectLowCoverage(data) {
-    const mstrRows = data?.MSTR || [];
-    const seedLowMap = new Map(
-      (seedData?.MSTR || [])
-        .filter((r) => r.length >= 4 && r[3] != null && Number.isFinite(Number(r[3])))
-        .map((r) => [r[0], Number(r[3])])
-    );
-    const missingAll = [];
-    const fixableFromSeed = [];
-    const manualMissing = [];
-    for (const r of mstrRows) {
-      const hasLow = r.length >= 4 && r[3] != null && Number.isFinite(Number(r[3]));
-      if (!hasLow) {
-        missingAll.push(r[0]);
-        if (seedLowMap.has(r[0])) fixableFromSeed.push(r[0]);
-        else manualMissing.push(r[0]);
-      }
-    }
-    return { missingAll, fixableFromSeed, manualMissing, seedLowMap };
-  }
-
-  function syncCloudUI() {
-    $('loginForm').classList.toggle('hidden', Boolean(user));
-    $('signedBox').classList.toggle('hidden', !user);
-    if (user) {
-      $('userEmail').textContent = user.email;
-      $('seedBtn').classList.toggle('hidden', validData(cloudData));
-      const cov = validData(cloudData) ? inspectLowCoverage(cloudData) : { fixableFromSeed: [] };
-      const showBackfill = !cloudSchemaMissingLow && cov.fixableFromSeed.length > 0;
-      $('backfillLowBtn').classList.toggle('hidden', !showBackfill);
-      if (showBackfill) {
-        $('backfillLowBtn').textContent = `補齊雲端 MSTR 歷史最低價（${cov.fixableFromSeed.length} 筆）`;
-      }
-    }
-  }
-
-  async function fetchAll(sym, withLow) {
-    const out = [];
-    const cols = withLow ? 'trade_date,open,close,low' : 'trade_date,open,close';
-    for (let from = 0; ; from += 1000) {
-      const { data, error } = await sb
-        .from('market_daily_prices')
-        .select(cols)
-        .eq('user_id', user.id)
-        .eq('symbol', sym)
-        .order('trade_date', { ascending: true })
-        .range(from, from + 999);
-      if (error) throw error;
-      if (!data.length) break;
-      if (sym === 'MSTR') {
-        data.forEach((r) =>
-          out.push([
-            r.trade_date,
-            Number(r.open),
-            Number(r.close),
-            withLow && r.low != null ? Number(r.low) : null,
-          ])
-        );
-      } else {
-        data.forEach((r) => out.push([r.trade_date, Number(r.open), Number(r.close)]));
-      }
-      if (data.length < 1000) break;
-    }
-    return out;
-  }
-
-  async function readCloud() {
-    if (!sb || !user) return;
-    setStatus('正在讀取雲端行情與策略設定...');
-    cloudSchemaMissingLow = false;
-    try {
-      let MSTR;
-      let MSTU;
-      try {
-        [MSTR, MSTU] = await Promise.all([fetchAll('MSTR', true), fetchAll('MSTU', false)]);
-      } catch (err) {
-        const msg = String(err?.message || err || '');
-        if (err?.code === '42703' || msg.toLowerCase().includes('low')) {
-          cloudSchemaMissingLow = true;
-          [MSTR, MSTU] = await Promise.all([fetchAll('MSTR', false), fetchAll('MSTU', false)]);
-        } else {
-          throw err;
-        }
-      }
-
-      cloudData = { MSTR, MSTU };
-
-      const { data: set } = await sb
-        .from('strategy_settings')
-        .select('value')
-        .eq('user_id', user.id)
-        .eq('key', SETTINGS_KEY)
-        .maybeSingle();
-      params = E.checkParams(set?.value || E.DEFAULTS);
-      fillParams();
-
-      if (cloudSchemaMissingLow) {
-        setStatus('雲端資料表尚未新增 low 欄位，請先至 Supabase SQL Editor 新增欄位');
-      } else if (validData(cloudData)) {
-        const cov = inspectLowCoverage(cloudData);
-        if (cov.missingAll.length > 0) {
-          setStatus(
-            `已同步雲端資料（最新 ${MSTR.at(-1)[0]}），尚有 ${cov.missingAll.length} 筆 MSTR 缺最低價`
-          );
-        } else {
-          setStatus(`已同步雲端資料（最新 ${MSTR.at(-1)[0]}）`);
-        }
-      } else {
-        setStatus('已登入；雲端尚未初始化，點下方按鈕寫入初始歷史資料');
-      }
-    } catch (err) {
-      setStatus(`讀取雲端失敗：${err.message || err}`);
-    }
-    syncCloudUI();
-    renderAll();
-  }
-
-  async function initCloud() {
-    if (!sb || !user) return;
-    if (cloudSchemaMissingLow) {
-      setStatus(`請先在 Supabase SQL Editor 執行：${SQL_ADD_LOW}`);
-      return;
-    }
-    $('seedBtn').disabled = true;
-    setStatus('正在比對並補齊雲端初始資料（只補缺漏，不覆蓋已存紀錄）...');
-    try {
-      const existing = new Set([
-        ...(cloudData?.MSTR || []).map((r) => `MSTR|${r[0]}`),
-        ...(cloudData?.MSTU || []).map((r) => `MSTU|${r[0]}`),
-      ]);
-      const payload = [
-        ...seedData.MSTR.filter((r) => !existing.has(`MSTR|${r[0]}`)).map((r) => ({
-          user_id: user.id,
-          symbol: 'MSTR',
-          trade_date: r[0],
-          open: r[1],
-          close: r[2],
-          low: r[3] ?? null,
-        })),
-        ...seedData.MSTU.filter((r) => !existing.has(`MSTU|${r[0]}`)).map((r) => ({
-          user_id: user.id,
-          symbol: 'MSTU',
-          trade_date: r[0],
-          open: r[1],
-          close: r[2],
-        })),
-      ];
-      for (let i = 0; i < payload.length; i += 400) {
-        const { error } = await sb
-          .from('market_daily_prices')
-          .upsert(payload.slice(i, i + 400), {
-            onConflict: 'user_id,symbol,trade_date',
-            ignoreDuplicates: true,
-          });
-        if (error) throw error;
-      }
-      const { error: setErr } = await sb
-        .from('strategy_settings')
-        .upsert(
-          { user_id: user.id, key: SETTINGS_KEY, value: allowedParams(params) },
-          { onConflict: 'user_id,key' }
-        );
-      if (setErr) throw setErr;
-      await readCloud();
-    } catch (err) {
-      setStatus(`初始化失敗：${err.message || err}`);
-    } finally {
-      $('seedBtn').disabled = false;
-    }
-  }
-
-  async function backfillCloudLow() {
-    if (!sb || !user || !validData(cloudData)) return;
-    if (cloudSchemaMissingLow) {
-      setStatus(`請先在 Supabase SQL Editor 執行：${SQL_ADD_LOW}`);
-      return;
-    }
-    const cov = inspectLowCoverage(cloudData);
-    if (!cov.fixableFromSeed.length) return;
-    $('backfillLowBtn').disabled = true;
-    setStatus(`正在補齊 ${cov.fixableFromSeed.length} 筆歷史 MSTR 最低價（保留既有開收盤價）...`);
-    try {
-      const fixSet = new Set(cov.fixableFromSeed);
-      const payload = cloudData.MSTR.filter((r) => fixSet.has(r[0])).map((r) => ({
-        user_id: user.id,
-        symbol: 'MSTR',
-        trade_date: r[0],
-        open: r[1],
-        close: r[2],
-        low: cov.seedLowMap.get(r[0]),
-      }));
-      for (let i = 0; i < payload.length; i += 400) {
-        const { error } = await sb
-          .from('market_daily_prices')
-          .upsert(payload.slice(i, i + 400), { onConflict: 'user_id,symbol,trade_date' });
-        if (error) throw error;
-      }
-      await readCloud();
-    } catch (err) {
-      setStatus(`補齊歷史最低價失敗：${err.message || err}`);
-    } finally {
-      $('backfillLowBtn').disabled = false;
-    }
-  }
-
-  function prefillDatePrices(dateStr) {
-    if (!validData(cloudData)) return;
-    const m = cloudData.MSTR.find((r) => r[0] === dateStr);
-    const u = cloudData.MSTU.find((r) => r[0] === dateStr);
-    if (m && u) {
-      $('mOpen').value = m[1];
-      $('mLow').value = m[3] != null ? m[3] : '';
-      $('mClose').value = m[2];
-      $('uOpen').value = u[1];
-      $('uClose').value = u[2];
-      $('priceStatus').textContent = `已帶入 ${dateStr} 雲端既有資料，補填或修正後按「儲存並更新」即可。`;
-    }
-  }
-
-  async function savePrice(ev) {
-    ev.preventDefault();
-    if (!sb || !user) {
-      $('priceStatus').textContent = '請先展開右上角「雲端設定」登入後再寫入。';
-      return;
-    }
-    if (cloudSchemaMissingLow) {
-      $('priceStatus').textContent = `請先在 Supabase SQL Editor 執行：${SQL_ADD_LOW}`;
-      return;
-    }
-
-    const date = $('pDate').value;
-    const vals = ['mOpen', 'mLow', 'mClose', 'uOpen', 'uClose'].map((id) => Number($(id).value));
-    if (!date || vals.some((v) => !Number.isFinite(v) || v <= 0)) {
-      $('priceStatus').textContent = '請填入有效日期與 5 個正數價格（含 MSTR 最低價）。';
-      return;
-    }
-    const [mOpen, mLow, mClose, uOpen, uClose] = vals;
-    if (mLow > Math.min(mOpen, mClose) + 1e-6) {
-      $('priceStatus').textContent = 'MSTR 最低價不可高於開盤價或收盤價，請檢查是否填反。';
-      return;
-    }
-
-    const last = cloudData?.MSTR?.at(-1)?.[0];
-    const existsInCloud = Boolean(cloudData?.MSTR?.some((r) => r[0] === date));
-    if (last && date < last && !existsInCloud) {
-      $('priceStatus').textContent = `日期 ${date} 不在既有紀錄中且早於最新日期 ${last}；僅允許新增最新交易日或更新既有日期。`;
-      return;
-    }
-
-    $('priceStatus').textContent = '正在儲存到雲端...';
-    try {
-      const { error } = await sb.from('market_daily_prices').upsert(
-        [
-          { user_id: user.id, symbol: 'MSTR', trade_date: date, open: mOpen, close: mClose, low: mLow },
-          { user_id: user.id, symbol: 'MSTU', trade_date: date, open: uOpen, close: uClose },
-        ],
-        { onConflict: 'user_id,symbol,trade_date' }
-      );
-      if (error) throw error;
-      ['mOpen', 'mLow', 'mClose', 'uOpen', 'uClose'].forEach((id) => ($(id).value = ''));
-      $('priceStatus').textContent = `已儲存 ${date}（含 MSTR 最低價）並同步重新計算。`;
-      await readCloud();
-    } catch (err) {
-      $('priceStatus').textContent = `儲存失敗：${err.message || err}`;
-    }
-  }
-
-  async function saveParams(ev) {
-    ev.preventDefault();
-    params = E.checkParams({
-      mstr: $('pMstr').value,
-      mstu: $('pMstu').value,
-      long: $('pLong').value,
-      slope: $('pSlope').value,
-      useOverheat: $('pUseOverheat').checked,
-      overheatPct: $('pOverheatPct').value,
-      coolPct: $('pCoolPct').value,
-    });
-    fillParams();
-    renderAll();
-
-    if (sb && user) {
-      const { error } = await sb
-        .from('strategy_settings')
-        .upsert(
-          { user_id: user.id, key: SETTINGS_KEY, value: allowedParams(params) },
-          { onConflict: 'user_id,key' }
-        );
-      $('paramStatus').textContent = error
-        ? `已在目前頁面套用，但雲端儲存失敗：${error.message}`
-        : '已套用並儲存到雲端（v7 專屬設定）。';
-    } else {
-      $('paramStatus').textContent = '已在目前頁面套用（登入雲端即可永久同步）。';
-    }
-  }
-
-  function renderLowWarning() {
-    const box = $('lowWarnBanner');
-    const chips = $('missingLowChips');
-    const data = activeData();
-    const cov = inspectLowCoverage(data);
-
-    if (cloudSchemaMissingLow) {
-      box.classList.remove('hidden');
-      box.innerHTML = `<strong>Supabase 尚未新增 low 欄位：</strong>請先至 Supabase SQL Editor 執行 <code>${SQL_ADD_LOW}</code> 後重新整理，才能儲存與計算 MSTR 最低價回踩冷卻。`;
-      chips.classList.add('hidden');
-      chips.innerHTML = '';
-      return;
-    }
-
-    if (cov.missingAll.length > 0) {
-      box.classList.remove('hidden');
-      const parts = [];
-      if (cov.fixableFromSeed.length > 0) {
-        parts.push(`有 ${cov.fixableFromSeed.length} 筆歷史資料可展開右上角「雲端設定」一鍵補齊`);
-      }
-      if (cov.manualMissing.length > 0) {
-        parts.push(`有 ${cov.manualMissing.length} 筆近期自填日期缺 MSTR 最低價（可在下方表單點擊日期快速補填）`);
-      }
-      box.innerHTML = `<strong>提醒（過熱冷卻解鎖需使用 MSTR 每日最低價）：</strong>${parts.join('；')}。未補齊前不會誤判解鎖，但可能延後解鎖時點。`;
-    } else {
-      box.classList.add('hidden');
-      box.textContent = '';
-    }
-
-    if (validData(cloudData) && cov.manualMissing.length > 0) {
-      chips.classList.remove('hidden');
-      chips.innerHTML =
-        `<span class="muted">點擊快速補填 MSTR 最低價：</span>` +
-        cov.manualMissing
-          .slice(-15)
-          .map((d) => `<button type="button" class="chip-btn" data-fill-date="${d}">${d}</button>`)
-          .join('');
-    } else {
-      chips.classList.add('hidden');
-      chips.innerHTML = '';
-    }
-  }
-
-  function renderOverheatBanner(d) {
-    const pill = $('overheatStatusPill');
-    const meta = $('overheatMeta');
-    pill.className = 'oh-pill';
-
-    if (d.overheatState === 'disabled') {
-      pill.classList.add('oh-off');
-      pill.textContent = '過熱控管：已關閉';
-      meta.textContent = '目前採純原版 2x 規則，不依乖離率降槓桿。';
-    } else if (d.overheatState === 'trigger_open') {
-      pill.classList.add('oh-warn');
-      pill.textContent = `過熱警戒觸發（昨收乖離 ${fmtBias(d.bias)} ≥ +${params.overheatPct}%）`;
-      meta.textContent = '只要今日開盤維持多頭（非轉現金），將自動鎖定 2x 槓桿並降回 100% MSTR (1x)。';
-    } else if (d.overheatState === 'locked_ready') {
-      pill.classList.add('oh-ready');
-      pill.textContent = `已回踩冷卻線（昨低乖離 ${fmtBias(d.lowBias)} ≤ +${d.effCool}%）`;
-      meta.textContent = `昨日盤中已回踩至 ${fmtPrice(d.coolPrice)} 內；今日 MSTR 開盤高於 ${fmtPrice(d.mth)} 即解鎖 2x（仍須同時符合 200MA 與 MSTU ${params.mstu}MA）。`;
-    } else if (d.overheatState === 'locked_missing_low') {
-      pill.classList.add('oh-warn');
-      pill.textContent = '過熱鎖定中（缺少昨日 MSTR 最低價）';
-      meta.textContent = '無法確認昨日是否已回踩冷卻線，請先補填昨日 MSTR 最低價。';
-    } else if (d.overheatState === 'locked') {
-      pill.classList.add('oh-warn');
-      pill.textContent = '過熱降槓桿鎖定中（限制最高 1x MSTR）';
-      meta.textContent = `須等昨日 MSTR 盤中最低價回落至 ${fmtPrice(d.coolPrice)}（乖離 ≤ +${d.effCool}%）且隔日開盤站上 ${fmtPrice(d.mth)}，或先轉現金才解鎖。`;
-    } else {
-      pill.classList.add('oh-ok');
-      pill.textContent = `過熱狀態：正常（昨收乖離 ${fmtBias(d.bias)}）`;
-      meta.textContent = `收盤觸及 +${params.overheatPct}%（約 ${fmtPrice(d.overheatPrice)}）以上才會啟動隔日開盤自動降槓桿。`;
-    }
-  }
-
-  function renderDaily() {
-    decision = E.nextDecision(rows, params);
-    const d = decision;
-
-    $('sourcePill').textContent = validData(cloudData)
-      ? `雲端資料 · 最新收盤 ${d.date}`
-      : `內建歷史 · 最新收盤 ${d.date}`;
-
-    renderLowWarning();
-
-    $('currentPos').textContent = LABEL[d.current];
-    $('currentPos').className = `big-pos pos-${d.current.toLowerCase()}`;
-    $('currentMeta').textContent =
-      `參數：MSTR ${params.mstr}MA / MSTU ${params.mstu}MA / 長期 ${params.long}MA（${params.slope}日斜率）｜` +
-      `過熱控管：${params.useOverheat ? `開啟（+${params.overheatPct}% 觸發 / +${d.effCool}% 回踩解鎖）` : '關閉'}｜` +
-      `大趨勢：${d.bull ? '符合牛市（允許 2x）' : '未達牛市（上限 1x）'}`;
-
-    renderOverheatBanner(d);
-
-    $('mstrTh').textContent = fmtPrice(d.mth);
-    $('mstrClose').textContent = `昨日收盤 ${fmtPrice(d.lastMstr)}｜昨日最低 ${fmtPrice(d.lastMstrLow)}`;
-    $('mstuTh').textContent = fmtPrice(d.uth);
-    $('mstuClose').textContent = `昨日收盤 ${fmtPrice(d.lastMstu)}`;
-
-    if (params.useOverheat) {
-      $('biasInfo').textContent = d.overheated
-        ? `冷卻 ≤ ${fmtPrice(d.coolPrice)}`
-        : `警戒 ≥ ${fmtPrice(d.overheatPrice)}`;
-      $('biasDetail').textContent = `昨收乖離 ${fmtBias(d.bias)}｜昨低乖離 ${fmtBias(d.lowBias)}`;
-    } else {
-      $('biasInfo').textContent = '已關閉';
-      $('biasDetail').textContent = `昨收乖離 ${fmtBias(d.bias)}（僅供參考）`;
-    }
-
-    $('caseGrid').innerHTML = d.combinations
-      .map((c) => {
-        let actText;
-        let extraClass = '';
-        if (c.isOverheatSwitch) {
-          actText = `過熱降槓桿（2x → 1x）：開盤賣出 MSTU，換回 ${LABEL[c.target]}`;
-          extraClass = ' overheat';
-        } else if (c.changed) {
-          actText = `需要換倉：改成 ${LABEL[c.target]}`;
-        } else {
-          actText = `維持不動：繼續持有 ${LABEL[c.target]}`;
-        }
-        return `<div class="case-card ${c.changed ? 'change' : 'hold'}${extraClass}">
-          <div class="case-cond">若 MSTR ${c.mHigh ? `開盤高於 ${fmtPrice(d.mth)}` : `開盤不高於 ${fmtPrice(d.mth)}`}，且 MSTU ${c.uRule}</div>
-          <div class="case-act">${actText}</div>
-        </div>`;
-      })
-      .join('');
-
-    $('priceHint').textContent = validData(cloudData)
-      ? `目前雲端最新日期為 ${d.date}；新增下一交易日或點選上方缺漏日期即可補填 MSTR 最低價。`
-      : '目前顯示內建歷史資料；登入右上角雲端設定後即可每天寫入最新開收盤與最低價。';
-    if (!$('pDate').value) $('pDate').value = nextWeekday(d.date);
-    $('quickOut').textContent = '';
-  }
-
-  function quick(ev) {
-    ev.preventDefault();
-    const mo = Number($('qMstr').value);
-    const uo = Number($('qMstu').value);
-    if (!Number.isFinite(mo) || mo <= 0 || !Number.isFinite(uo) || uo <= 0) {
-      $('quickOut').textContent = '請輸入大於 0 的 MSTR 與 MSTU 今日開盤價。';
-      return;
-    }
-    const out = decision.evaluate(mo, uo);
-    if (out.isOverheatSwitch) {
-      $('quickOut').textContent =
-        `過熱降槓桿觸發（昨收乖離 ${fmtBias(out.bias)}）：請於開盤賣出 MSTU，換回 ${LABEL[out.target]}。`;
-    } else if (out.changed) {
-      $('quickOut').textContent = `需要換倉：請於開盤將部位由 ${LABEL[decision.current]} 調整為 ${LABEL[out.target]}。`;
-    } else {
-      const lockNote =
-        params.useOverheat && out.overheated ? '（目前仍處於過熱降槓桿鎖定狀態）' : '';
-      $('quickOut').textContent = `維持不動：繼續持有 ${LABEL[out.target]}${lockNote}。`;
-    }
-  }
-
-  function svgLineChart(el, dates, series, opts) {
-    const W = 760;
-    const H = 250;
-    const P = { l: 64, r: 16, t: 16, b: 30 };
-    const iw = W - P.l - P.r;
-    const ih = H - P.t - P.b;
-    const all = series.flatMap((s) => s.values);
-    const min = opts.min ?? Math.min(...all);
-    const max = opts.max ?? Math.max(...all);
-    const toY = (v) =>
-      opts.log
-        ? P.t + ih * (1 - (Math.log10(Math.max(v, 1)) - Math.log10(Math.max(min, 1))) / Math.max(Math.log10(max) - Math.log10(min), 0.01))
-        : P.t + ih * (1 - (v - min) / Math.max(max - min, 0.0001));
-    const toX = (i) => P.l + (iw * i) / Math.max(dates.length - 1, 1);
-
-    const ticks = 4;
-    const grid = [];
-    for (let t = 0; t <= ticks; t++) {
-      const frac = t / ticks;
-      const val = opts.log
-        ? Math.pow(10, Math.log10(min) + frac * (Math.log10(max) - Math.log10(min)))
-        : min + frac * (max - min);
-      const y = toY(val);
-      grid.push(
-        `<line x1="${P.l}" y1="${y}" x2="${W - P.r}" y2="${y}" stroke="#e2e8f0"/><text x="${P.l - 8}" y="${y + 4}" text-anchor="end" fill="#64748b" font-size="11">${opts.fmt(val)}</text>`
-      );
-    }
-
-    const xMarks = [0, Math.floor(dates.length / 2), dates.length - 1]
-      .map(
-        (i) =>
-          `<text x="${toX(i)}" y="${H - 8}" text-anchor="middle" fill="#64748b" font-size="11">${dates[i]}</text>`
-      )
-      .join('');
-
-    const paths = series
-      .map(
-        (s) =>
-          `<path fill="none" stroke="${s.color}" stroke-width="${s.width || 2}" d="${s.values
-            .map((v, i) => `${i ? 'L' : 'M'}${toX(i).toFixed(1)},${toY(v).toFixed(1)}`)
-            .join('')}"/>`
-      )
-      .join('');
-
-    const legend = series
-      .map((s) => `<span><i style="background:${s.color}"></i>${s.name}</span>`)
-      .join('');
-
-    el.innerHTML = `<div class="legend">${legend}</div><svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${grid.join('')}${paths}${xMarks}</svg>`;
-  }
-
-  function renderStudy() {
-    const w = WINDOWS[activeWin];
-    $('winTitle').textContent = w.title;
-    $('winDesc').textContent = w.desc;
-
-    const sig = E.signals(rows, params, w.mode);
-    const strat = E.simulate(rows, sig, w.start, w.init, params.cost);
-    const mstr = E.holdSeries(rows, w.start, 'mc');
-    const mstu = E.holdSeries(rows, w.start, 'uc');
-
-    $('studyMetrics').innerHTML = `<table><thead><tr><th>項目</th><th>目前策略</th><th>持有 MSTR</th><th>持有 MSTU</th></tr></thead><tbody>
-      <tr><td>期末淨值（$10,000 起）</td><td><strong>${fmt$(strat.end)}</strong></td><td>${fmt$(mstr.end)}</td><td>${fmt$(mstu.end)}</td></tr>
-      <tr><td>累積報酬</td><td>${fmtPct(strat.ret)}</td><td>${fmtPct(mstr.ret)}</td><td>${fmtPct(mstu.ret)}</td></tr>
-      <tr><td>年化報酬（CAGR）</td><td>${fmtPct(strat.cagr)}</td><td>${fmtPct(mstr.cagr)}</td><td>${fmtPct(mstu.cagr)}</td></tr>
-      <tr><td>最大回撤（MDD）</td><td>${fmtPct(strat.mdd)}</td><td>${fmtPct(mstr.mdd)}</td><td>${fmtPct(mstu.mdd)}</td></tr>
-      <tr><td>策略換倉次數</td><td colspan="3">${strat.trades} 次（含過熱自動降槓桿 ${strat.overheatSwitches} 次，每次完整換倉已扣 0.35% 摩擦成本）</td></tr>
-    </tbody></table>`;
-
-    svgLineChart(
-      $('curveChart'),
-      strat.dates,
-      [
-        { name: '目前策略', color: '#0f766e', width: 2.5, values: strat.equity },
-        { name: '持有 MSTR', color: '#2563eb', values: mstr.equity },
-        { name: '持有 MSTU', color: '#94a3b8', values: mstu.equity },
-      ],
-      { log: true, fmt: fmt$ }
-    );
-
-    svgLineChart(
-      $('mddChart'),
-      strat.dates,
-      [
-        { name: '目前策略', color: '#0f766e', width: 2.5, values: strat.dd },
-        { name: '持有 MSTR', color: '#2563eb', values: mstr.dd },
-        { name: '持有 MSTU', color: '#94a3b8', values: mstu.dd },
-      ],
-      { min: -1, max: 0, fmt: (v) => `${Math.round(v * 100)}%` }
-    );
-
-    const grid = E.gridScan(rows, params);
-    const ms = [...new Set(grid.map((g) => g.mstr))];
-    const us = [...new Set(grid.map((g) => g.mstu))];
-    const cell = (m, u) => grid.find((g) => g.mstr === m && g.mstu === u);
-    $('gridTable').innerHTML = `<table><thead><tr><th>MSTR \\ MSTU</th>${us
-      .map((u) => `<th>${u}</th>`)
-      .join('')}</tr></thead><tbody>${ms
-      .map(
-        (m) =>
-          `<tr><th>${m}</th>${us
-            .map((u) => {
-              const c = cell(m, u);
-              return `<td class="${c.current ? 'cur' : ''}"><div>${fmt$(c.hEnd)}</div><small>真實 ${fmt$(c.rEnd)} / MDD ${fmtPct(c.rMdd)}</small></td>`;
-            })
-            .join('')}</tr>`
-      )
-      .join('')}</tbody></table>`;
-  }
-
-  function renderAll() {
-    rows = E.makeRows(activeData(), params.drag);
-    renderDaily();
-    renderStudy();
-  }
-
-  function wire() {
-    document.querySelectorAll('.tab').forEach((btn) =>
-      btn.addEventListener('click', () => {
-        document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn));
-        $('dailyPage').classList.toggle('hidden', btn.dataset.page !== 'daily');
-        $('studyPage').classList.toggle('hidden', btn.dataset.page !== 'study');
-      })
-    );
-
-    $('cloudToggle').addEventListener('click', () => $('cloudPanel').classList.toggle('hidden'));
-    $('quickForm').addEventListener('submit', quick);
-    $('priceForm').addEventListener('submit', savePrice);
-    $('paramForm').addEventListener('submit', saveParams);
-    $('pUseOverheat').addEventListener('change', syncOverheatInputs);
-
-    $('pDate').addEventListener('change', (ev) => prefillDatePrices(ev.target.value));
-    $('missingLowChips').addEventListener('click', (ev) => {
-      const btn = ev.target.closest('[data-fill-date]');
-      if (!btn) return;
-      const d = btn.dataset.fillDate;
-      $('pDate').value = d;
-      prefillDatePrices(d);
-      $('mLow').focus();
-    });
-
-    $('resetBtn').addEventListener('click', () => {
-      params = E.checkParams(E.DEFAULTS);
-      fillParams();
-      renderAll();
-      $('paramStatus').textContent = '已恢復預設參數（20 / 17 / 200 / 20，過熱 +50% / 冷卻 0%）；按「套用並儲存」可寫入雲端。';
-    });
-
-    $('windowTabs').addEventListener('click', (ev) => {
-      const b = ev.target.closest('.seg');
-      if (!b) return;
-      activeWin = b.dataset.win;
-      document.querySelectorAll('.seg').forEach((x) => x.classList.toggle('active', x === b));
-      renderStudy();
-    });
-
-    $('loginForm').addEventListener('submit', async (ev) => {
-      ev.preventDefault();
-      if (!sb) {
-        setStatus('未設定 Supabase 連線資訊。');
-        return;
-      }
-      setStatus('登入中...');
-      const { error } = await sb.auth.signInWithPassword({
-        email: $('email').value.trim(),
-        password: $('password').value,
-      });
-      if (error) setStatus(`登入失敗：${error.message}`);
-    });
-
-    $('logoutBtn').addEventListener('click', async () => {
-      if (sb) await sb.auth.signOut();
-      cloudData = null;
-      cloudSchemaMissingLow = false;
-      user = null;
-      params = E.checkParams(E.DEFAULTS);
-      fillParams();
-      syncCloudUI();
-      setStatus('已登出，改回顯示內建歷史資料。');
-      renderAll();
-    });
-
-    $('seedBtn').addEventListener('click', initCloud);
-    $('backfillLowBtn').addEventListener('click', backfillCloudLow);
-  }
-
-  async function boot() {
-    wire();
-    fillParams();
-    seedData = await fetch('./seed_prices.json', { cache: 'no-store' }).then((r) => r.json());
-    renderAll();
-
-    if (!sb) {
-      setStatus('目前使用內建歷史資料（未設定雲端）。');
-      return;
-    }
-
-    const { data } = await sb.auth.getSession();
-    user = data?.session?.user || null;
-    syncCloudUI();
-    if (user) await readCloud();
-    else setStatus('尚未登入雲端，目前顯示內建歷史資料。');
-
-    sb.auth.onAuthStateChange(async (_ev, sess) => {
-      user = sess?.user || null;
-      syncCloudUI();
-      if (user) await readCloud();
-    });
-  }
-
-  boot().catch((err) => {
-    $('currentPos').textContent = '載入失敗';
-    $('currentMeta').textContent = String(err.message || err);
-  });
+/* v6: only signals + 3-window research + opt-in parameter editing. No portfolio ledger. */
+(function(){'use strict';
+const E=window.StrategyEngine,$=id=>document.getElementById(id),CFG=window.SUPABASE_CONFIG||{};
+const hasCloud=!!(CFG.url&&CFG.publishableKey),PRICE_KEY='mstr_mstu_official_ohlc_v6',PARAM_KEY='mstr_mstu_strategy_params_v6';
+const FMT=n=>Number(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+const PRICE=n=>Number(n).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:4});
+const PCT=n=>(n*100).toFixed(1)+'%';
+const LABEL={CASH:'100% CASH',MSTR:'100% MSTR',MSTU:'100% MSTU'};
+let db=null,user=null,mode=hasCloud?'cloud':'local',prices=null,rows=null,params={...E.DEFAULTS},hybrid=null,live=null,decision=null,timer=null,results={},scanCache=null;
+function alertUser(msg,bad=false){const el=$('alertBox');el.textContent=msg;el.className='alertbox show'+(bad?' error':'');clearTimeout(timer);timer=setTimeout(()=>el.className='alertbox',5000);}
+function badge(s){$('syncBadge').textContent=s;}
+function busy(on){for(const k of ['saveUpdate','saveParamsBtn','loginBtn','signupBtn','seedBtn','cloudReload'])$(k).disabled=on;}
+function nextWeekday(day){let d=new Date(day+'T12:00:00Z');do{d.setUTCDate(d.getUTCDate()+1);}while([0,6].includes(d.getUTCDay()));return d.toISOString().slice(0,10);}
+function checkBar(x){return /^\d{4}-\d{2}-\d{2}$/.test(x[0])&&Number.isFinite(x[1])&&x[1]>0&&Number.isFinite(x[2])&&x[2]>0;}
+function cleanPrices(p){return {MSTR:(p.MSTR||[]).slice().sort((a,b)=>a[0].localeCompare(b[0])),MSTU:(p.MSTU||[]).slice().sort((a,b)=>a[0].localeCompare(b[0]))};}
+function addBar(p,sym,bar){if(!checkBar(bar))throw Error('日線資料無效：'+sym+' '+bar[0]);const a=p[sym],k=a.findIndex(x=>x[0]===bar[0]);if(k>=0)a[k]=bar;else a.push(bar);a.sort((a,b)=>a[0].localeCompare(b[0]));}
+function validData(){return prices?.MSTR?.length>=260&&prices?.MSTU?.length>=15;}
+function allowedParams(obj){try{return E.checkParams({mstr:Number(obj.mstr),mstu:Number(obj.mstu),long:Number(obj.long),slope:Number(obj.slope),cost:E.DEFAULTS.cost,drag:E.DEFAULTS.drag});}catch(err){throw Error('策略設定錯誤：'+err.message);}}
+function paramText(){return `MSTR ${params.mstr} · MSTU ${params.mstu} · 長線 ${params.long}／斜率 ${params.slope}`;}
+function fillParams(){for(const [k,id] of [['mstr','paramMstr'],['mstu','paramMstu'],['long','paramLong'],['slope','paramSlope']])$(id).value=params[k];$('currentParamsBadge').textContent=paramText();}
+function render(){if(!validData()){badge('等待匯入正式行情');$('modelTarget').textContent='需初始化行情';return;}
+ try{
+  rows=E.makeRows(prices,params.drag);hybrid=E.signals(rows,params,'hybrid');live=E.signals(rows,params,'realOnly');decision=E.nextDecision(rows,hybrid,params);
+  renderDaily();renderStudy();badge((mode==='cloud'?'雲端已同步':'本機展示')+' · '+rows.at(-1).date);
+ }catch(err){badge('資料或計算錯誤');alertUser(err.message,true);console.error(err);}
+}
+function renderDaily(){const r=rows.at(-1),d=decision;
+ $('lastDate').textContent=r.date;$('nextDate').textContent='下次預估交易日 '+nextWeekday(r.date);
+ $('modelTarget').textContent=LABEL[d.previous];
+ $('modelExplanation').textContent=d.previous==='CASH'?'最後已完成交易日的模型風險狀態為現金；若翌日價格方向與昨收不同，仍須等待下一次收盤確認。':d.previous==='MSTU'?'模型處於加槓桿狀態。MSTU 先跌破短均線可轉 MSTR；MSTR 風險訊號則可直接轉 CASH。':'模型已確認持有 MSTR；只有長期牛市條件與 MSTU 短線強勢同時成立時才轉 MSTU。';
+ $('bullLabel').textContent='牛市條件：'+(d.bull?'成立':'未成立');$('paramShort').textContent=paramText();
+ $('mstrSmaLabel').textContent=`SMA${params.mstr}`;$('mstuSmaLabel').textContent=`SMA${params.mstu}`;
+ $('mstrThreshold').textContent='$'+PRICE(d.m);$('mstuThreshold').textContent='$'+PRICE(d.u);
+ $('mstrCloseSide').textContent=`昨收 $${PRICE(d.mc)}，在均線${d.mPrevAbove?'上':'下'}方`;
+ $('mstuCloseSide').textContent=`昨收 $${PRICE(d.uc)}，在均線${d.uPrevAbove?'上':'下'}方`;
+ $('callout').textContent=d.bull?'長線牛市允許 MSTU；是否啟用仍需 MSTR 和 MSTU 個別的「昨收＋今日價格」確認。':'長線牛市尚未成立，因此下次確認最多只會是 MSTR 或 CASH，不會加入 MSTU。';
+ const out=$('matrix');out.replaceChildren();
+ for(const item of d.combinations){
+  const box=document.createElement('div');box.className='case-card '+item.target.toLowerCase() ;
+  const h=document.createElement('div');h.className='bounds';h.textContent=`MSTR ${item.mstrAbove?'高於':'低於'} $${PRICE(d.m)} · MSTU ${item.mstuAbove?'高於':'低於'} $${PRICE(d.u)}`;
+  const b=document.createElement('strong');b.className='target';b.textContent='→ '+LABEL[item.target];
+  const sm=document.createElement('small');sm.textContent=(item.target===d.previous?'維持模型狀態':'模型 '+d.previous+' → '+item.target)+'；'+(!item.mConfirm?'MSTR 未二次確認，沿用前狀態；':'MSTR 二次確認；')+(!item.uConfirm?'MSTU 未二次確認':'MSTU 二次確認');
+  box.append(h,b,sm);out.append(box);
+ }
+ if(!$('updateDate').value||$('updateDate').value<=r.date)$('updateDate').value=nextWeekday(r.date);
+}
+function renderStudy(){fillParams();const cases={
+ historical:E.simulate(rows,hybrid,'2022-10-10','MSTR',params.cost),
+ live:E.simulate(rows,live,'2024-09-18','MSTR',params.cost),
+ forward:E.simulate(rows,live,'2026-11-20','MODEL',params.cost)};results=cases;
+ for(const [key,v] of Object.entries(cases)){
+  $(key+'Strategy').textContent='$'+FMT(v.strategy);$(key+'Hold').textContent='$'+FMT(v.benchmark);
+  $(key+'Mdd').textContent=PCT(v.mdd);$(key+'Trades').textContent=v.trades+' 次';
+  paint($(key+'Chart'),v.curve,v.buyhold);
+ }
+ // Rankings depend on settings and date; old rankings become stale after any update.
+ $('rankHistorical').textContent='按「掃描候選參數」重新計算';$('rankLive').textContent='按「掃描候選參數」重新計算';
+ scanCache=null;$('scanStatus').textContent='目前使用 '+paramText()+'。排行榜是樣本內比較，不會自動套用。';
+}
+function paint(canvas,s,b){const ctx=canvas.getContext('2d'),rect=canvas.getBoundingClientRect();if(rect.width<20||rect.height<20)return;
+ const ratio=window.devicePixelRatio||1,w=rect.width,h=rect.height;canvas.width=Math.round(w*ratio);canvas.height=Math.round(h*ratio);ctx.setTransform(ratio,0,0,ratio,0,0);ctx.clearRect(0,0,w,h);
+ const pad={l:52,r:10,t:14,b:29},cw=w-pad.l-pad.r,ch=h-pad.t-pad.b;const all=s.concat(b).map(x=>x.value).filter(x=>x>0);const lo=Math.min(...all),hi=Math.max(...all),flat=hi/lo<1.05;
+ const ymin=flat?Math.min(9500,lo*.98):lo*.88,ymax=flat?Math.max(10500,hi*1.02):hi*1.2;
+ const log=!flat&&ymax/ymin>3,sc=x=>log?Math.log(x):x,yl=sc(ymin),yh=sc(ymax);
+ const X=i=>pad.l+cw*(s.length===1?.5:i/(s.length-1)),Y=v=>pad.t+ch*(1-(sc(Math.max(ymin,Math.min(ymax,v)))-yl)/(yh-yl));
+ ctx.font='10px system-ui';ctx.textAlign='right';ctx.fillStyle='#8391a5';
+ for(let k=0;k<=3;k++){const f=k/3,y=pad.t+ch*f;ctx.strokeStyle='#e7edf5';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(pad.l,y);ctx.lineTo(w-pad.r,y);ctx.stroke();const val=log?Math.exp(yh-(yh-yl)*f):ymax-(ymax-ymin)*f;ctx.fillText(val>=1000?'$'+Math.round(val/1000)+'k':'$'+Math.round(val),pad.l-6,y+3);}
+ function trace(data,color){ctx.strokeStyle=color;ctx.lineWidth=2;ctx.beginPath();data.forEach((x,i)=>i===0?ctx.moveTo(X(i),Y(x.value)):ctx.lineTo(X(i),Y(x.value)));if(data.length===1){ctx.moveTo(X(0)-2,Y(data[0].value));ctx.lineTo(X(0)+2,Y(data[0].value));}ctx.stroke();}
+ trace(b,'#e8a14a');trace(s,'#4779ea');ctx.fillStyle='#8795a8';ctx.textAlign='left';ctx.fillText(s[0].date,pad.l,h-6);ctx.textAlign='right';ctx.fillText(s.at(-1).date,w-pad.r,h-6);
+}
+function quick(){if(!decision)return alertUser('先載入資料',true);const m=Number($('testMstr').value),u=Number($('testMstu').value);if(!(m>0&&u>0))return alertUser('請輸入兩檔價格',true);
+ const x=decision.evaluate(m,u);$('quickResult').textContent=`條件式目標 ${LABEL[x.target]}；${x.target===decision.previous?'模型維持不變':`模型 ${decision.previous} → ${x.target}`}。MSTR ${x.mConfirm?'確認':'未確認'}，MSTU ${x.uConfirm?'確認':'未確認'}。僅供盤前參考，不是已執行交易。`;
+ $('quickResult').className='quick-result ok';
+}
+function renderRanking(el,items){const t=document.createElement('table');t.className='rank-table';const head=document.createElement('thead');head.innerHTML='<tr><th>#</th><th>MSTR</th><th>MSTU</th><th>長線</th><th>期末</th><th>MDD</th><th>事件</th></tr>';t.append(head);
+ const body=document.createElement('tbody');items.slice(0,12).forEach((a,i)=>{const row=document.createElement('tr');if(a.m===params.mstr&&a.u===params.mstu&&a.l===params.long)row.className='current-row';
+ for(const val of [i+1,a.m,a.u,a.l,'$'+FMT(a.end),PCT(a.mdd),a.trades]){const c=document.createElement('td');c.textContent=val;row.append(c);}body.append(row);});t.append(body);el.replaceChildren(t);}
+function applyScanFilter(){
+ if(!scanCache)return;
+ const limit=Number($('scanLimit').value),a=scanCache.historical.filter(x=>-x.mdd<=limit),b=scanCache.live.filter(x=>-x.mdd<=limit);
+ renderRanking($('rankHistorical'),a);renderRanking($('rankLive'),b);
+ $('scanStatus').textContent=`320 組已掃描；最大回撤條件 ${limit===1?'不限':(limit*100).toFixed(0)+'% 以內'}。歷史符合 ${a.length} 組，純真實符合 ${b.length} 組。`
+ +(a.length?`歷史最高 $${FMT(a[0].end)}（${a[0].m}/${a[0].u}/${a[0].l}）。`:'歷史無符合組合。')
+ +(b.length?`純真實最高 $${FMT(b[0].end)}（${b[0].m}/${b[0].u}/${b[0].l}）。`:'純真實無符合組合。')+'此為樣本內排名。';
+}
+async function scan(){if(!rows){alertUser('尚未載入行情',true);return;}
+ $('scanBtn').disabled=true;const a=[],b=[],grid=[];for(const m of [16,18,20,22,24,26,28,30])for(const u of [7,9,11,13,15,17,19,21])for(const l of [150,175,200,225,250])grid.push({m,u,l});
+ $('scanStatus').textContent=`正在掃描 ${grid.length} 組候選，計算兩段回測中…`;
+ try{for(let i=0;i<grid.length;i++){
+  const g=grid[i],p={...params,mstr:g.m,mstu:g.u,long:g.l,slope:20};
+  const h=E.signals(rows,p,'hybrid'),x=E.simulate(rows,h,'2022-10-10','MSTR',p.cost);
+  const y=E.signals(rows,p,'realOnly'),z=E.simulate(rows,y,'2024-09-18','MSTR',p.cost);
+  a.push({m:g.m,u:g.u,l:g.l,end:x.strategy,mdd:x.mdd,trades:x.trades});b.push({m:g.m,u:g.u,l:g.l,end:z.strategy,mdd:z.mdd,trades:z.trades});
+  if(i%40===39){$('scanStatus').textContent=`已完成 ${i+1} / ${grid.length} 組…`;await new Promise(res=>requestAnimationFrame(res));}
+ }
+ a.sort((x,y)=>y.end-x.end);b.sort((x,y)=>y.end-x.end);scanCache={historical:a,live:b};applyScanFilter();
+ }catch(err){alertUser('掃描失敗：'+err.message,true);}finally{$('scanBtn').disabled=false;}
+}
+async function readSeed(){const res=await fetch('seed_prices.json',{cache:'no-store'});if(!res.ok)throw Error('無法載入 seed_prices.json。直接雙擊 HTML 時請改以本機 HTTP server 或 GitHub Pages 開啟。');return cleanPrices(await res.json());}
+async function readLocal(){const p=await readSeed();try{for(const row of JSON.parse(localStorage.getItem(PRICE_KEY)||'[]')){for(const sym of ['MSTR','MSTU'])addBar(p,sym,[row.date,Number(row[sym+'_open']),Number(row[sym+'_close'])]);}}catch(e){console.warn(e);alertUser('本機新增資料無法載入：'+e.message,true);}return p;}
+function saveLocal(date,m,u){const list=JSON.parse(localStorage.getItem(PRICE_KEY)||'[]'),r={date,MSTR_open:m[1],MSTR_close:m[2],MSTU_open:u[1],MSTU_close:u[2]};const k=list.findIndex(x=>x.date===date);if(k>=0)list[k]=r;else list.push(r);localStorage.setItem(PRICE_KEY,JSON.stringify(list));}
+async function readCloud(){const p={MSTR:[],MSTU:[]};for(const sym of ['MSTR','MSTU']){let i=0;for(;;){const {data,error}=await db.from('market_daily_prices').select('trade_date,open,close').eq('user_id',user.id).eq('symbol',sym).order('trade_date',{ascending:true}).range(i,i+799);if(error)throw error;for(const r of data)p[sym].push([r.trade_date,Number(r.open),Number(r.close)]);if(data.length<800)break;i+=800;}}return p;}
+async function loadCloudParams(){const {data,error}=await db.from('strategy_settings').select('params').eq('user_id',user.id).maybeSingle();if(error)throw error;params=data?allowedParams(data.params):{...E.DEFAULTS};}
+async function reloadCloud(){prices=await readCloud();await loadCloudParams();if(validData())render();else{$('modelTarget').textContent='等待首次匯入行情';badge('需要初始化');}showAccess();}
+async function initCloud(){if(!user)return;try{busy(true);const p=await readSeed();const existing=await readCloud();const seen=new Set();for(const s of ['MSTR','MSTU'])for(const r of existing[s])seen.add(s+'|'+r[0]);
+ const rows=[];for(const s of ['MSTR','MSTU'])for(const r of p[s])if(!seen.has(s+'|'+r[0]))rows.push({user_id:user.id,symbol:s,trade_date:r[0],open:r[1],close:r[2]});
+ // SAFETY: append missing historical rows only. Never overwrite any existing cloud prices.
+ for(let i=0;i<rows.length;i+=200){const {error}=await db.from('market_daily_prices').upsert(rows.slice(i,i+200),{onConflict:'user_id,symbol,trade_date'});if(error)throw error;badge(`匯入 ${Math.min(i+200,rows.length)} / ${rows.length}`);}
+ await reloadCloud();alertUser(rows.length?'已補齊 '+rows.length+' 筆歷史資料，原有雲端價格未被覆蓋。':'所有歷史資料都已存在，沒有重複覆蓋。');
+ }catch(e){alertUser('初始化失敗：'+e.message,true);}finally{busy(false);}}
+async function login(isNew){const email=$('email').value.trim(),password=$('password').value;if(!email||password.length<6)return alertUser('請提供 Email 與至少 6 碼密碼',true);try{busy(true);const {data,error}=isNew?await db.auth.signUp({email,password}):await db.auth.signInWithPassword({email,password});if(error)throw error;
+ if(isNew&&!data.session){alertUser('註冊成功，請先到信箱完成驗證，再回網站登入。');return;}
+ user=data.user;await reloadCloud();alertUser('登入成功。');}catch(e){alertUser('登入失敗：'+e.message,true);}finally{busy(false);}}
+async function saveParams(e){e.preventDefault();let next;try{next=allowedParams({mstr:$('paramMstr').value,mstu:$('paramMstu').value,long:$('paramLong').value,slope:$('paramSlope').value});}catch(ex){return alertUser(ex.message,true);}
+ try{busy(true);if(mode==='cloud'){
+   if(!user)throw Error('請先登入 Supabase');const {error}=await db.from('strategy_settings').upsert({user_id:user.id,params:{mstr:next.mstr,mstu:next.mstu,long:next.long,slope:next.slope}},{onConflict:'user_id'});if(error)throw error;
+  }else localStorage.setItem(PARAM_KEY,JSON.stringify({mstr:next.mstr,mstu:next.mstu,long:next.long,slope:next.slope}));
+  params=next;render();alertUser('策略參數已套用。新的每日訊號與三段回測已同步重算。');
+ }catch(ex){alertUser('保存參數失敗：'+ex.message,true);}finally{busy(false);}}
+async function savePrice(ev){ev.preventDefault();if(!prices)return alertUser('請先匯入行情',true);
+ const date=$('updateDate').value,m=[date,Number($('mstrOpen').value),Number($('mstrClose').value)],u=[date,Number($('mstuOpen').value),Number($('mstuClose').value)];
+ if(!checkBar(m)||!checkBar(u))return alertUser('請輸入四個有效的正式美股價格',true);
+ if([0,6].includes(new Date(date+'T12:00:00Z').getUTCDay()))return alertUser('週末非美股正常交易日',true);
+ const last=prices.MSTR.at(-1)[0];if(date<last)return alertUser('為避免損壞 SMA，目前只能更新最後一天或新增更晚的交易日',true);
+ if(date===last&&!confirm(`確定更正 ${date} 最後一筆正式價格嗎？`))return;
+ if(date>last){let missing=[];for(let d=new Date(last+'T12:00:00Z'),stop=new Date(date+'T12:00:00Z');(d.setUTCDate(d.getUTCDate()+1),d<stop);){if(![0,6].includes(d.getUTCDay()))missing.push(d.toISOString().slice(0,10));}
+  if(missing.length&&!confirm('中間有 '+missing.length+' 個平日尚無資料（可能是休市，也可能漏填）：'+missing.slice(0,8).join('、')+'。如果漏掉交易日會造成 SMA 不正確。仍要繼續？'))return;
+  if(!confirm('請確認 '+date+' 的美股正常交易時段已結束，四個數字都是正式日線？'))return;}
+ const gap=Math.max(Math.abs(m[1]/prices.MSTR.at(-1)[2]-1),Math.abs(u[1]/prices.MSTU.at(-1)[2]-1));if(gap>.5&&!confirm('新價格相對前一日超過 50%！如果發生拆股，必須先重新統一復權尺度。仍要儲存？'))return;
+ try{busy(true);if(mode==='cloud'){
+  const {error}=await db.from('market_daily_prices').upsert([{user_id:user.id,symbol:'MSTR',trade_date:date,open:m[1],close:m[2]},{user_id:user.id,symbol:'MSTU',trade_date:date,open:u[1],close:u[2]}],{onConflict:'user_id,symbol,trade_date'});if(error)throw error;prices=await readCloud();
+  }else{saveLocal(date,m,u);addBar(prices,'MSTR',m);addBar(prices,'MSTU',u);}
+  $('updateForm').reset();render();alertUser('已儲存 '+date+'；均線、訊號與三段回測均已更新。');
+ }catch(ex){alertUser('儲存價格失敗：'+ex.message,true);}finally{busy(false);}}
+function showAccess(){$('authArea').hidden=!(hasCloud&&!user);$('signoutBtn').hidden=!(hasCloud&&user);$('cloudReload').hidden=!(hasCloud&&user);$('seedBtn').hidden=!(hasCloud&&user&&!validData());
+ $('connectionText').textContent=!hasCloud?'目前尚未設定 Supabase；只使用瀏覽器本機示範資料，跨裝置不會同步。':user?'已登入 '+user.email+'。market_daily_prices 與 strategy_settings 皆受 RLS 保護。':'請先註冊／登入，再第一次匯入歷史行情。';
+ $('setupHint').textContent=hasCloud?'資料庫建表 SQL 及 GitHub Pages 操作詳見 README。登入後請確認頂部顯示雲端同步。':'GitHub Pages 與 Supabase 連線需要在 config.js 填寫 URL 與 publishable key。';}
+async function boot(){
+ document.querySelectorAll('.page-tabs button').forEach(btn=>btn.addEventListener('click',()=>{for(const x of document.querySelectorAll('.view-page'))x.hidden=x.id!==btn.dataset.target;for(const b of document.querySelectorAll('.page-tabs button'))b.classList.toggle('tab-active',b===btn);if(rows&&btn.dataset.target==='studyPage')for(const [key,v] of Object.entries(results))paint($(key+'Chart'),v.curve,v.buyhold);}));
+ $('settingsToggle').onclick=()=>{$('connectionPanel').hidden=!$('connectionPanel').hidden;showAccess()};$('hideSettings').onclick=()=>{$('connectionPanel').hidden=true};
+ $('loginBtn').onclick=()=>login(false);$('signupBtn').onclick=()=>login(true);$('seedBtn').onclick=initCloud;
+ $('cloudReload').onclick=async()=>{try{await reloadCloud();alertUser('雲端資料已更新')}catch(e){alertUser(e.message,true)}};
+ $('signoutBtn').onclick=async()=>{await db.auth.signOut();user=null;prices=null;badge('請登入');$('modelTarget').textContent='請登入';showAccess();};
+ $('updateForm').addEventListener('submit',savePrice);$('paramForm').addEventListener('submit',saveParams);
+ $('resetParamsBtn').onclick=()=>{for(const [k,id] of [['mstr','paramMstr'],['mstu','paramMstu'],['long','paramLong'],['slope','paramSlope']])$(id).value=E.DEFAULTS[k];alertUser('已填入預設值。按「套用並同步設定」後才會生效。');};
+ $('testPriceBtn').onclick=quick;$('scanBtn').onclick=scan;$('scanLimit').onchange=applyScanFilter;
+ window.addEventListener('resize',()=>{if(rows&&Object.keys(results).length)for(const key of Object.keys(results))paint($(key+'Chart'),results[key].curve,results[key].buyhold);});
+ try{if(hasCloud){if(!window.supabase?.createClient)throw Error('Supabase CDN 載入失敗，檢查網路連線');db=window.supabase.createClient(CFG.url,CFG.publishableKey);
+  const {data}=await db.auth.getUser();user=data?.user||null;
+  if(user)await reloadCloud();else{badge('等待登入');$('modelTarget').textContent='請登入 Supabase';$('connectionPanel').hidden=false;}
+ }else{mode='local';try{const s=JSON.parse(localStorage.getItem(PARAM_KEY)||'null');if(s)params=allowedParams(s);}catch(e){console.warn('Invalid local settings',e)}prices=await readLocal();render();}
+ }catch(e){badge('載入失敗');$('connectionPanel').hidden=false;alertUser('初始化失敗：'+e.message,true);console.error(e);}showAccess();
+}
+boot();
 })();

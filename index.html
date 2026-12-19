@@ -1,169 +1,25 @@
-<!DOCTYPE html>
-<html lang="zh-Hant">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>MSTR / MSTU 每日換倉看板</title>
-  <link rel="stylesheet" href="./style.css">
-  <link rel="stylesheet" href="./extras.css">
-</head>
-<body>
-  <header class="topbar">
-    <div class="brand">
-      <h1>MSTR / MSTU 換倉看板</h1>
-      <span id="sourcePill" class="pill">載入資料中...</span>
-    </div>
-    <nav class="nav">
-      <button class="tab active" data-page="daily">每日操作</button>
-      <button class="tab" data-page="study">策略研究</button>
-      <button id="cloudToggle" class="ghost">雲端設定</button>
-    </nav>
-  </header>
-
-  <section id="cloudPanel" class="cloud-drawer hidden">
-    <div class="cloud-row">
-      <div id="cloudStatus" class="muted">正在檢查雲端狀態...</div>
-      <form id="loginForm" class="inline-form">
-        <input id="email" type="email" placeholder="Supabase Email" required>
-        <input id="password" type="password" placeholder="密碼" required>
-        <button type="submit">登入雲端</button>
-      </form>
-      <div id="signedBox" class="inline-form hidden">
-        <span id="userEmail" class="muted"></span>
-        <button id="seedBtn" type="button" class="secondary">初始化雲端歷史資料</button>
-        <button id="backfillLowBtn" type="button" class="warn-btn hidden">補齊雲端 MSTR 歷史最低價</button>
-        <button id="logoutBtn" type="button" class="ghost">登出</button>
-      </div>
-    </div>
-  </section>
-
-  <main class="wrap">
-    <section id="dailyPage">
-      <div id="lowWarnBanner" class="warn-banner hidden"></div>
-
-      <article class="card hero">
-        <div class="eyebrow">目前建議持有部位</div>
-        <div id="currentPos" class="big-pos">計算中...</div>
-        <div id="currentMeta" class="muted"></div>
-        <div class="oh-box">
-          <span id="overheatStatusPill" class="oh-pill">載入中...</span>
-          <span id="overheatMeta" class="muted"></span>
-        </div>
-      </article>
-
-      <article class="card">
-        <h2>今天的確認門檻</h2>
-        <div class="thresholds">
-          <div class="th-box">
-            <div class="eyebrow">MSTR 短期均線門檻</div>
-            <div id="mstrTh" class="th-val">--</div>
-            <div id="mstrClose" class="muted"></div>
-          </div>
-          <div class="th-box">
-            <div class="eyebrow">MSTU 短期均線門檻</div>
-            <div id="mstuTh" class="th-val">--</div>
-            <div id="mstuClose" class="muted"></div>
-          </div>
-          <div class="th-box">
-            <div class="eyebrow">MSTR 過熱 / 冷卻線</div>
-            <div id="biasInfo" class="th-val">--</div>
-            <div id="biasDetail" class="muted"></div>
-          </div>
-        </div>
-        <div id="caseGrid" class="case-grid"></div>
-      </article>
-
-      <article class="card">
-        <h2>開盤價即時確認（不存檔）</h2>
-        <p class="muted">開盤當下輸入今天的開盤價，立即知道是否需要換倉，以及是否觸發過熱降槓桿或解鎖。</p>
-        <form id="quickForm" class="quick-form">
-          <label>今日 MSTR 開盤價<input id="qMstr" type="number" step="0.0001" placeholder="例如 135.20" required></label>
-          <label>今日 MSTU 開盤價<input id="qMstu" type="number" step="0.0001" placeholder="例如 4.15" required></label>
-          <button type="submit">立即確認動作</button>
-        </form>
-        <div id="quickOut" class="result-line"></div>
-      </article>
-
-      <article class="card">
-        <h2>每日開盤前輸入昨日收盤價</h2>
-        <p id="priceHint" class="muted">只需輸入一個交易日（含 MSTR 昨日最低價，用於判斷過熱回踩冷卻）。</p>
-        <div id="missingLowChips" class="chip-row hidden"></div>
-        <form id="priceForm" class="entry-grid">
-          <label>交易日期<input id="pDate" type="date" required></label>
-          <label>MSTR 開盤<input id="mOpen" type="number" step="0.0001" required></label>
-          <label>MSTR 最低<input id="mLow" type="number" step="0.0001" required></label>
-          <label>MSTR 收盤<input id="mClose" type="number" step="0.0001" required></label>
-          <label>MSTU 開盤<input id="uOpen" type="number" step="0.0001" required></label>
-          <label>MSTU 收盤<input id="uClose" type="number" step="0.0001" required></label>
-          <button type="submit">儲存並更新今日建議</button>
-        </form>
-        <div id="priceStatus" class="muted"></div>
-      </article>
-    </section>
-
-    <section id="studyPage" class="hidden">
-      <article class="card">
-        <div class="study-head">
-          <h2>歷史驗證與比較</h2>
-          <div id="windowTabs" class="seg-group">
-            <button class="seg active" data-win="hybrid2022">2022 週期含合成 MSTU</button>
-            <button class="seg" data-win="real2024">2024 真實 MSTU</button>
-            <button class="seg" data-win="track2026">2026 持續追蹤</button>
-          </div>
-        </div>
-        <h3 id="winTitle"></h3>
-        <p id="winDesc" class="muted"></p>
-        <div id="studyMetrics" class="table-wrap"></div>
-        <div class="charts">
-          <div><h3>淨值曲線（對數刻度）</h3><div id="curveChart" class="chart-box"></div></div>
-          <div><h3>回撤曲線（MDD）</h3><div id="mddChart" class="chart-box"></div></div>
-        </div>
-      </article>
-
-      <article class="card">
-        <h2>參數調整與過熱控管</h2>
-        <p class="muted">系統預設為 MSTR 20 / MSTU 17 / 長期 200 / 斜率 20，並啟用過熱降槓桿（+50% 觸發、0% 最低價回踩解鎖）。</p>
-        <form id="paramForm" class="param-grid">
-          <label>MSTR 短期均線<input id="pMstr" type="number" min="2" max="80" required></label>
-          <label>MSTU 短期均線<input id="pMstu" type="number" min="2" max="80" required></label>
-          <label>MSTR 長期均線<input id="pLong" type="number" min="40" max="400" required></label>
-          <label>長期均線斜率天數<input id="pSlope" type="number" min="1" max="80" required></label>
-          <label class="check-label">
-            <span>過熱自動降槓桿 (2x→1x)</span>
-            <span class="check-wrap"><input id="pUseOverheat" type="checkbox"> 啟用</span>
-          </label>
-          <label>過熱觸發正乖離率 (%)<input id="pOverheatPct" type="number" min="10" max="150" step="1" required></label>
-          <label>冷卻回踩容許乖離率 (%)<input id="pCoolPct" type="number" min="0" max="100" step="1" required></label>
-          <div class="param-actions">
-            <button type="submit">套用並儲存</button>
-            <button id="resetBtn" type="button" class="ghost">恢復預設參數</button>
-          </div>
-        </form>
-        <div id="paramStatus" class="muted"></div>
-      </article>
-
-      <article class="card">
-        <h2>附近參數穩健性網格</h2>
-        <p class="muted">依目前過熱控管設定，顯示 2022 含合成 MSTU 期末淨值，下方小字為 2024 真實 MSTU 期末淨值與最大回撤。</p>
-        <div id="gridTable" class="table-wrap"></div>
-      </article>
-
-      <article class="card">
-        <h2>規則與資料說明</h2>
-        <ul class="notes">
-          <li><strong>三種全倉狀態：</strong>100% 現金、100% MSTR（1 倍）、100% MSTU（2 倍），一律在隔日開盤換倉，沒有未來函數。</li>
-          <li><strong>雙確認原則：</strong>昨日收盤與今日開盤站在同一側才切換進出狀態，降低單日開盤假跌破與反覆洗盤。</li>
-          <li><strong>牛市過濾：</strong>只有 MSTR 昨日收盤高於長期均線且長期均線斜率向上，才允許切進 2 倍 MSTU。</li>
-          <li><strong>過熱自動降槓桿（2x→1x）：</strong>前日 MSTR 收盤正乖離達門檻（預設 +50%）時，隔日開盤鎖定 2 倍槓桿並降回 1 倍 MSTR；須等昨日盤中最低價回落至冷卻乖離率內（預設 0%，即觸及短期均線）且隔日開盤站上短期均線，或先轉持現金後才解鎖。</li>
-          <li><strong>研究假設：</strong>比較基準採每次完整換倉 0.35% 總摩擦成本、合成 MSTU 年化算術拖累 40%、現金 0% 收益。</li>
-        </ul>
-      </article>
-    </section>
-  </main>
-
-  <script src="./config.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script src="./engine.js"></script>
-  <script src="./app.js"></script>
-</body>
-</html>
+<!doctype html><html lang="zh-Hant"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="theme-color" content="#101b30"><title>MSTR × MSTU｜訊號與回測研究</title>
+<link rel="stylesheet" href="style.css"><link rel="stylesheet" href="extras.css"></head><body>
+<header class="site-header"><div class="wrap topbar"><div class="identity"><span class="logo">M</span><div><b>MSTR / MSTU</b><small>三段輪動 · CASH 0% APR</small></div></div><div class="topactions"><span class="sync" id="syncBadge">讀取中</span><button class="ghost" id="settingsToggle">雲端連線</button></div></div></header>
+<main class="wrap">
+<nav class="page-tabs" aria-label="頁面切換"><button id="tab-daily" class="tab-active" data-target="dailyPage">每日訊號</button><button id="tab-study" data-target="studyPage">回測研究與參數設定</button></nav>
+<section id="connectionPanel" class="surface access" hidden><div class="rowbetween"><div><span class="eyebrow">DATABASE</span><h2>Supabase 雲端連線</h2></div><button class="small-ghost" id="hideSettings">收起</button></div><p class="subtle" id="connectionText">—</p><div id="authArea" hidden><div class="auth-grid"><label>電子信箱<input id="email" type="email" autocomplete="username" placeholder="you@example.com"></label><label>密碼<input id="password" type="password" autocomplete="current-password" placeholder="至少 6 碼"></label></div><div class="rowactions"><button id="loginBtn" class="primary">登入</button><button id="signupBtn" class="outline">註冊</button></div></div><div class="rowactions"><button id="signoutBtn" class="outline" hidden>登出</button><button id="cloudReload" class="outline" hidden>重新從雲端讀取</button><button id="seedBtn" class="primary" hidden>首次匯入歷史資料</button></div><p id="setupHint" class="micro">初次使用請依 README 建立資料表與登入。</p></section>
+<section id="dailyPage" class="view-page">
+<section class="intro"><div><span class="eyebrow">DAILY DECISION</span><h1>今天該做什麼？</h1><p class="subtle">早上補上昨天的美股正式開、收盤價；立即查看今日價格門檻、條件式目標部位。<strong>不需填真實持倉或本金。</strong></p></div><div class="dateflag"><span>正式行情截止</span><b id="lastDate">—</b><small id="nextDate">—</small></div></section>
+<section class="grid main-grid"><div class="signal-hero"><span class="hero-eyebrow">依最後已完成交易日的已確認模型狀態</span><div class="hero-target" id="modelTarget">—</div><p id="modelExplanation">載入行情中</p><div class="hero-bottom"><span id="bullLabel">牛市判斷：—</span><span id="paramShort">—</span></div></div><div class="surface today-plan"><span class="eyebrow">NEXT SESSION LEVELS</span><h2>今天的確認門檻</h2><p id="callout" class="subtle">—</p><div class="thresholds"><div><span>MSTR · <span id="mstrSmaLabel">SMA22</span></span><strong id="mstrThreshold">—</strong><small id="mstrCloseSide">—</small></div><div><span>MSTU · <span id="mstuSmaLabel">SMA13</span></span><strong id="mstuThreshold">—</strong><small id="mstuCloseSide">—</small></div></div></div></section>
+<section class="surface decision-block"><div class="rowbetween"><div><span class="eyebrow">CONDITIONAL INSTRUCTIONS</span><h2>今天的價格情境與目標部位</h2></div><span class="neutral-tag">依昨收訊號與今日確認價判斷</span></div><p class="subtle compact">「維持」是指模型已確認的原狀態；若昨收和今日價格位於均線不同側，原規則不會立刻反向換倉。</p><div id="matrix" class="matrix-grid"><div class="muted-placeholder">準備計算…</div></div>
+<div class="verify-box"><div class="verify-title">選用：用當下看到的價格試算（不會儲存）</div><div class="quote-grid"><label>MSTR 參考價<input id="testMstr" type="number" min="0" step="any" placeholder="輸入報價"></label><label>MSTU 參考價<input id="testMstu" type="number" min="0" step="any" placeholder="輸入報價"></label><button id="testPriceBtn" class="primary">試算目標</button></div><div id="quickResult" class="quick-result">輸入兩檔同時間點、同價格尺度的報價即可估計，沒有記帳功能。</div></div><p class="footnote">歷史回測採「前日收盤＋隔日正式開盤確認」。在幣安盤前操作並非同一交易規則，不能把歷史績效視為盤前實盤可實現績效；也不能保證確認後仍按開盤成交價買賣。</p></section>
+<section class="surface update"><div class="rowbetween"><div><span class="eyebrow">ONE TASK PER TRADING DAY</span><h2>早上更新前一交易日的美股正式行情</h2></div><span class="neutral-tag">4 個價格</span></div><p class="subtle compact">美股正式日線、且與歷史資料維持相同復權尺度。CASH 不需要報價，<strong>不可混入幣安報價</strong>。</p><form id="updateForm"><div class="entry-grid"><label>美國交易日期<input id="updateDate" type="date" required></label><div class="entry-sub">MSTR <span>正式 Open / Close</span></div><label>開盤價<input id="mstrOpen" type="number" inputmode="decimal" min="0.000001" step="any" required></label><label>收盤價<input id="mstrClose" type="number" inputmode="decimal" min="0.000001" step="any" required></label><div class="entry-sub">MSTU <span>正式 Open / Close</span></div><label>開盤價<input id="mstuOpen" type="number" inputmode="decimal" min="0.000001" step="any" required></label><label>收盤價<input id="mstuClose" type="number" inputmode="decimal" min="0.000001" step="any" required></label></div><div class="save-row"><label class="checkbox"><input id="closedConfirm" type="checkbox" required> 我確認已收盤、四個價格是正式美股日線</label><button id="saveUpdate" class="primary" type="submit">更新行情與訊號</button></div></form><p class="micro">如發生拆股或資料供應商復權基準更新，請先統一歷史價格尺度再更新；本頁不會自動修正拆股。漏填交易日不可直接跳過，否則 SMA 計算會偏離真實值。</p></section></section>
+<section id="studyPage" class="view-page" hidden><section class="intro"><div><span class="eyebrow">RESEARCH & CONFIGURATION</span><h1>回測研究與 SMA 設定</h1><p class="subtle">所有方案共用同一套交易邏輯。參數排名僅供研究，不會自動修改每天的交易訊號。</p></div></section>
+<section class="surface study-settings"><div class="rowbetween"><div><span class="eyebrow">ACTIVE STRATEGY</span><h2>目前採用的參數</h2></div><span id="currentParamsBadge" class="neutral-tag">—</span></div><p class="subtle compact">設定儲存後，**每日操作表與全部回測會一起重算**。策略仍是 100% MSTU ⇄ 100% MSTR ⇄ 100% CASH，長線條件需股價高於長均線且長均線比指定天數前上升。</p><form id="paramForm"><div class="param-grid"><label>MSTR 短均線天數<input id="paramMstr" type="number" min="2" max="80" step="1" required></label><label>MSTU 短均線天數<input id="paramMstu" type="number" min="2" max="80" step="1" required></label><label>牛市長均線天數<input id="paramLong" type="number" min="40" max="400" step="1" required></label><label>長線斜率比較天數<input id="paramSlope" type="number" min="1" max="100" step="1" required></label></div><div class="save-row"><button class="primary" id="saveParamsBtn" type="submit">套用並同步設定</button><button class="outline" type="button" id="resetParamsBtn">恢復 22／13／200／20</button></div></form><p class="micro">比較基準採每次完整換倉 **0.35% 總摩擦成本**、合成 MSTU 年化算術拖累 **40%**、現金 0% 收益。這兩項是研究假設，非幣安的實際成交數據。</p></section>
+<section class="research-section"><div class="research-heading"><div><span class="eyebrow">THREE HISTORICAL WINDOWS</span><h2>三個獨立起點的績效</h2></div><span class="neutral-tag">各自初始 $10,000</span></div><div class="research-grid three-grid">
+<article class="surface research-card"><div class="rowbetween"><h3>2022/10/10 熊市前期</h3><b class="date-pill">含上市前模擬</b></div><p class="micro">此前 MSTU 不存在，先用合成資料；2024/9/18 起一律採真實 MSTU 價格。</p><div class="metrics"><div><small>三段輪動</small><strong id="historicalStrategy">—</strong></div><div><small>純 MSTR</small><strong id="historicalHold">—</strong></div><div><small>最大回撤</small><strong id="historicalMdd">—</strong></div><div><small>換倉事件</small><strong id="historicalTrades">—</strong></div></div><div class="chart-container"><canvas id="historicalChart"></canvas></div></article>
+<article class="surface research-card"><div class="rowbetween"><h3>2024/9/18 MSTU 上市</h3><b class="date-pill">純真實 MSTU</b></div><p class="micro">SMA 僅以上市後真實 MSTU 收盤建立；足夠樣本前不啟用 MSTU 部位。</p><div class="metrics"><div><small>三段輪動</small><strong id="liveStrategy">—</strong></div><div><small>純 MSTR</small><strong id="liveHold">—</strong></div><div><small>最大回撤</small><strong id="liveMdd">—</strong></div><div><small>換倉事件</small><strong id="liveTrades">—</strong></div></div><div class="chart-container"><canvas id="liveChart"></canvas></div></article>
+<article class="surface research-card"><div class="rowbetween"><h3>2026/11/20 起追蹤</h3><b class="date-pill">尚待未來資料</b></div><p class="micro">輪動組從當日已確認模型部位開始；對照組從當日收盤買入 MSTR。</p><div class="metrics"><div><small>三段輪動</small><strong id="forwardStrategy">—</strong></div><div><small>純 MSTR</small><strong id="forwardHold">—</strong></div><div><small>最大回撤</small><strong id="forwardMdd">—</strong></div><div><small>換倉事件</small><strong id="forwardTrades">—</strong></div></div><div class="chart-container"><canvas id="forwardChart"></canvas></div></article>
+</div><p class="micro">圖表：<span style="color:#4779ea">■</span> 三段輪動　<span style="color:#e8a14a">■</span> 純持有 MSTR。最大回撤依每日收盤淨值計算，不含盤中回撤。</p></section>
+<section class="surface scan-block"><div class="rowbetween"><div><span class="eyebrow">PARAMETER RESEARCH</span><h2>歷史最佳均線組合</h2></div><div class="rowactions"><label style="font-size:12px;color:#56657a">最大回撤篩選 <select id="scanLimit" style="margin-left:6px;padding:9px;border:1px solid #d5deeb;border-radius:9px"><option value="1">不限</option><option value="0.5">不超過 50%</option><option value="0.6">不超過 60%</option><option value="0.7">不超過 70%</option></select></label><button id="scanBtn" class="primary">掃描候選參數</button></div></div><p class="subtle compact">固定斜率比較 20 日，掃描 MSTR SMA 16～30（每 2 日）、MSTU SMA 7～21（每 2 日）、長線 SMA 150／175／200／225／250，共 320 組。分別比較「2022 長期混合」及「2024 上市後純真實 MSTU」表現。<strong>2026/11/20 起的短資料尚不適合選最優參數。</strong></p><p class="micro" id="scanStatus">按下掃描後顯示各組合期末資產、最大回撤、換倉次數。研究排行榜不會自動改動正式使用參數。</p>
+<div class="scan-grid"><div><h3>2022 起：樣本內最高期末資產</h3><div id="rankHistorical" class="rank-wrap">尚未掃描</div></div><div><h3>2024 上市後：純真實價格最佳表現</h3><div id="rankLive" class="rank-wrap">尚未掃描</div></div></div><p class="footnote">最佳排名是以已知歷史事後挑選，有過度擬合風險。若把榜首組合直接拿去執行，原本回測績效不具有獨立預測力。建議檢查鄰近參數、兩個期間排名及未來尚未發生的資料，而不是每天改到第一名。</p></section>
+<section class="surface methodology"><span class="eyebrow">EXECUTION RULES</span><h2>統一交易邏輯</h2><p>收盤確認、次交易日開盤確認；只在兩次價格同側時變更對應狀態。MSTR 位於短均線下方 → 100% CASH；MSTR 確認強勢且「股價高於長均線、長均線高於 N 天前」又有 MSTU 強勢確認 → 100% MSTU；其他風險資產狀態 → 100% MSTR。</p><p class="micro">最新一日的日線只決定下一個交易日的條件表；長均線牛市判斷只使用已收盤資料，不能將未來價格帶入。2024 上市後真實報價不得替換成合成資料，若出現缺漏就停止回測並提示補齊。盤前交易需另外驗證。</p></section></section>
+<div id="alertBox" class="alertbox" role="status" aria-live="polite"></div><footer>研究與訊號工具，不會自動下單。不同交易平台的商品條件、報價與成交可能不同；使用槓桿 ETF 仍可能發生重大損失。</footer></main>
+<script src="config.js"></script><script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/dist/umd/supabase.min.js"></script><script src="engine.js"></script><script src="app.js"></script></body></html>
